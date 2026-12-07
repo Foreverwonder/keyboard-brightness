@@ -1,17 +1,36 @@
 #Requires AutoHotkey v2.0
 #SingleInstance Force
 ; ============================================================================
-;  键盘亮度调节  v3.1
+;  键盘亮度调节  v3.3
 ;
 ;  作用：把键盘上任意两个键变成「屏幕变暗 / 变亮」，
 ;        并按 Windows 原生样式弹出亮度条。
+;
+;  v3.2 相对 v3.1 的改动（都是冲着「锁屏解锁后按键没反应」去的）：
+;    1. 监听会话事件，解锁后自动重装键盘钩子，并把 WMI 预热一遍
+;    2. 每次按键先记一行「收到」，再记结果 —— 下次再失灵，日志能说清
+;       到底是钩子没收到，还是收到了但卡在调亮度那一步
+;    3. 调亮度超过 800ms 就丢弃 WMI 缓存，下次重建连接
+;    4. 亮度已经在 0 或 100 时也记一行，不再静默返回
+;
+;  v3.3 相对 v3.2 的改动（真修「解锁/登录后按了没反应」）：
+;    1. 热键去掉 * 前缀，改走 Windows 的 RegisterHotKey。
+;       这是根因修复 —— 钩子会随锁屏被系统摘掉且不自动装回，
+;       RegisterHotKey 由系统在消息层面派发，不存在这个问题。
+;    2. AfterUnlock 里改用 InstallKeybdHook(true, true) 真正重装钩子
+;       （v3.2 的 Suspend 切换并不保证重装，实测一直没修好）。
+;       现在热键不依赖钩子了，这一步只作为兜底保留。
+;    3. 补上 WTS_SESSION_LOGON(0x5) 监听 —— 冷启动登录走的是这个事件，
+;       v3.2 只听 LOCK/UNLOCK，「刚开机刚登录」根本没被处理。
+;    4. 解锁/登录后的重装延迟从 1.2 秒拉到 15 秒：登录阶段系统负载高，
+;       太早重装容易被再摘一次。
 ;
 ;  这个文件是程序本体，不要改它。
 ;  想换按键、改步长、改设置 —— 全部在 配置.ini 里改。
 ; ============================================================================
 
 APP_NAME := "键盘亮度调节"
-APP_VER  := "3.1"
+APP_VER  := "3.3"
 BASE_DIR := A_ScriptDir
 CFG_FILE := BASE_DIR "\配置.ini"
 LOG_FILE := BASE_DIR "\bright.log"
@@ -39,16 +58,28 @@ global HOTKEYS      := []           ; 已注册的热键表达式
 global MAPPING_ON   := ""
 global CAPTURED_VK  := 0
 global LAST_TICK    := 0
+global SELFTEST     := (A_Args.Length > 0 && A_Args[1] = "--selftest")
 
 A_IconTip := APP_NAME "  v" APP_VER
 
 ; ------------------------------- 启动 ------------------------------------
+; 优先级抬到 AboveNormal：钩子回调要靠它及时返回，系统才不会把它摘掉。
+try ProcessSetPriority("AboveNormal")
+
 LearnMissingKeys()                  ; 配置里写了 ? 就先抓键
 RegisterMapping()
-SyncStartup(CFG.Autostart)
+; 自检跑在临时目录里，绝不能让它把注册表里的自启路径改到临时目录去
+if (!SELFTEST)
+    SyncStartup(CFG.Autostart)
 RefreshDeviceState()
+InitSessionWatch()                  ; 锁屏解锁 → 自动重装钩子
 OnMessage(0x0219, OnDeviceChange)   ; WM_DEVICECHANGE：插拔键盘时重新判断
 Log("启动  v" APP_VER "   变暗=" CFG.Dim "   变亮=" CFG.Bright "   步长=" CFG.Step)
+
+if (SELFTEST) {
+    Log("自检通过   热键 " HOTKEYS.Length " 个")
+    ExitApp
+}
 
 ; ------------------------------- 配置 ------------------------------------
 ; 不用系统自带的 IniRead：它按系统 ANSI 编码读，配置文件里的中文键名会读不出来。
@@ -123,12 +154,20 @@ LoadConfig() {
 }
 
 ; 把配置里的键名翻译成 AutoHotkey 的热键写法
+;
+; v3.3 改动：去掉了 "*" 前缀。
+;   带 * 的写法强制走「低级键盘钩子」，钩子挂在桌面上，锁屏/登录时会被系统摘掉，
+;   而且摘掉之后 AHK 不会自己装回来 —— 这就是「解锁后按了没反应、点一下任务栏才好」
+;   的真凶（点任务栏只是碰巧触发重装，不是修复）。
+;   不带 * 时，AHK 改用 Windows 自己的 RegisterHotKey，由系统在消息层面派发，
+;   锁屏解锁不会丢，也不需要重装任何东西。
+;   代价：全局独占。实测 vkB1 / vkB2 在本机注册成功、注入能触发，没被别的程序占。
 KeyExpr(name) {
     global ALIAS
     if (name = "")
         return ""
     if (ALIAS.Has(name))
-        return "*vk" Format("{:02X}", ALIAS[name])
+        return "vk" Format("{:02X}", ALIAS[name])
     return name                     ; 其余交给 AutoHotkey 自己的语法
 }
 
@@ -259,6 +298,71 @@ OnDeviceChange(wParam, lParam, msg, hwnd) {
     return 0
 }
 
+; --------------------------- 会话事件（锁屏/解锁） -------------------------
+; 键盘钩子是挂在「桌面」上的东西。锁屏那一下桌面切走，钩子就跟着沉了；
+; 解锁回来时系统不一定帮你重新挂上。表现就是「刚解锁怎么按都没反应，
+; 过一会儿、点几个窗口才好」——不是程序死了，是钩子还浮在旧桌面上。
+; 所以这里收 WTS 的会话通知，解锁后主动重装一次钩子，并把 WMI 预热掉：
+; 解锁后第一次 WMI 查询常常要卡好几秒，卡在按键回调里就等于按键失灵。
+InitSessionWatch() {
+    try {
+        ok := DllCall("Wtsapi32\WTSRegisterSessionNotification", "Ptr", A_ScriptHwnd, "UInt", 0)
+        if (ok)
+            OnMessage(0x02B1, OnSessionChange)   ; WM_WTSSESSION_CHANGE
+        else
+            Log("会话通知注册失败，解锁后不会自动重建钩子")
+    } catch as e {
+        Log("会话通知异常：" e.Message)
+    }
+}
+
+OnSessionChange(wParam, lParam, msg, hwnd) {
+    if (wParam = 7) {                   ; WTS_SESSION_LOCK
+        Log("会话已锁定")
+    } else if (wParam = 8) {            ; WTS_SESSION_UNLOCK
+        Log("会话已解锁 → 15 秒后重装钩子")
+        SetTimer(AfterUnlock, -15000)
+    } else if (wParam = 5) {            ; WTS_SESSION_LOGON
+        ; v3.2 漏了这个：冷启动登录走的是 LOGON，不是 UNLOCK，
+        ; 所以「刚开机刚登录那一下按了没反应」根本没被处理过。
+        Log("会话已登录 → 15 秒后重装钩子")
+        SetTimer(AfterUnlock, -15000)
+    }
+    return 0
+}
+
+AfterUnlock() {
+    global HOTKEYS, MAPPING_ON
+    ; 用户自己在托盘菜单里暂停过，就别擅自解除他的暂停
+    if (A_IsSuspended) {
+        Log("处于暂停状态，跳过重建")
+        return
+    }
+    ; 1) 重装钩子。
+    ;    v3.2 用的是 Suspend(true)/Suspend(false)，官方文档并不保证它会重装钩子，
+    ;    实测也一直没能修好这个 bug。这里换成 InstallKeybdHook(true, true)：
+    ;    第二个参数 Force=true 才是「先卸载再重装」，
+    ;    文档原话是「如果系统因程序无响应而停止调用钩子，重新安装可能会让它恢复工作」。
+    ;    v3.3 起热键走 RegisterHotKey、不依赖钩子了，这一步只是兜底，不做也不影响按键。
+    try {
+        InstallKeybdHook(true, true)
+    } catch as e {
+        Log("重装钩子失败：" e.Message)
+    }
+    ; 2) 热键状态可能跟着丢了，按当前设备状态重新挂一遍
+    for expr in HOTKEYS {
+        try Hotkey(expr, MAPPING_ON ? "On" : "Off")
+    }
+    ; 3) 预热 WMI，把慢的那一次消化在这里，别让它落进按键回调
+    try {
+        cur := GetWmi().ExecQuery("SELECT CurrentBrightness FROM WmiMonitorBrightness").ItemIndex(0).CurrentBrightness
+        Log("解锁预热完成   当前亮度 " cur)
+    } catch as e {
+        GetWmi(true)
+        Log("解锁预热失败：" e.Message)
+    }
+}
+
 ; ------------------------------- 亮度 ------------------------------------
 BrightnessStep(delta, *) {
     global CFG, LAST_TICK
@@ -269,23 +373,40 @@ BrightnessStep(delta, *) {
         return
     LAST_TICK := now
 
+    ; 先记「收到」：万一后面卡住或抛错，日志也能证明钩子这一环是通的。
+    label := (delta < 0) ? "变暗" : "变亮"
+    Log("按键 " label " 收到")
+
+    t0 := A_TickCount
     try {
         wmi := GetWmi()
         cur := wmi.ExecQuery("SELECT CurrentBrightness FROM WmiMonitorBrightness").ItemIndex(0).CurrentBrightness
         nv := cur + delta
         nv := nv > 100 ? 100 : (nv < 0 ? 0 : nv)
-        if (nv = cur)
+        if (nv = cur) {
+            ; v3.1 这里直接 return，什么都不留。用户以为坏了，日志也看不出来。
+            Log("按键 " label "：已在边界 " cur "，不动")
             return
+        }
         wmi.ExecQuery("SELECT * FROM WmiMonitorBrightnessMethods").ItemIndex(0).WmiSetBrightness(1, nv)
         ShowBrightnessOSD()
         Log(Format("亮度 {1} → {2}", cur, nv))
     } catch as e {
+        GetWmi(true)                    ; 连接可能已经废了，丢掉重建
         Log("出错：" e.Message)
+    } finally {
+        dt := A_TickCount - t0
+        if (dt > 800) {
+            GetWmi(true)                ; 慢过一次就换新连接，别让下次继续慢
+            Log("慢：这次处理花了 " dt "ms，已丢弃 WMI 缓存")
+        }
     }
 }
 
-GetWmi() {
+GetWmi(reset := false) {
     static cached := ""
+    if (reset)
+        cached := ""
     if (cached = "")
         cached := ComObjGet("winmgmts:\\.\root\wmi")
     return cached
