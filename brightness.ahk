@@ -1,10 +1,10 @@
-#Requires AutoHotkey v2.0
-#SingleInstance Force
+﻿#Requires AutoHotkey v2.0
+#SingleInstance Off
 ; ============================================================================
-;  键盘亮度调节  v3.3
+;  键盘亮度调节  v3.5
 ;
 ;  作用：把键盘上任意两个键变成「屏幕变暗 / 变亮」，
-;        并按 Windows 原生样式弹出亮度条。
+;        并按 Windows 原生样式弹出亮度条；锁屏（含登录界面）时也能用。
 ;
 ;  v3.2 相对 v3.1 的改动（都是冲着「锁屏解锁后按键没反应」去的）：
 ;    1. 监听会话事件，解锁后自动重装键盘钩子，并把 WMI 预热一遍
@@ -27,10 +27,29 @@
 ;
 ;  这个文件是程序本体，不要改它。
 ;  想换按键、改步长、改设置 —— 全部在 配置.ini 里改。
+;
+;  v3.4 相对 v3.3 的改动（让锁屏时也能调亮度）：
+;    锁屏界面是另一个安全桌面（Winlogon），普通桌面上的热键收不到那边的按键，
+;    而且 RegisterHotKey 的占用是整个会话共享的（实测 1409 已被占用）。
+;    所以：锁屏时本脚本把 vkB2/vkB1 让出来，由 SYSTEM 级别的「锁屏助手」
+;    （锁屏守护.ahk，挂在 Winlogon 桌面）接手；解锁后本脚本再收回来。
+;    1. 收到「会话已锁定」→ 立刻释放热键；
+;    2. 收到「已解锁 / 已登录」→ 立刻回抢（每 300ms 试一次，最多约 9 秒）。
+;
+;  v3.5 相对 v3.4 的改动（把「锁屏也能调亮度」收进同一个程序）：
+;    锁屏是另一个桌面（Winlogon），只有 SYSTEM 进得去；热键只能挂在当前
+;    桌面才收得到。所以同一份脚本自己认身份，共用一个 exe、一份配置：
+;      正常启动（双击 / 开机自启）   → 主程序：托盘、热键、锁屏让键、解锁收回
+;      --boot（开机 SYSTEM 任务拉起）→ 启动器：把 --lock 实例放进 Winlogon 桌面，挂了重拉
+;      --lock（SYSTEM，Winlogon 桌面）→ 锁屏分身：锁屏时收两个亮度键，解锁就放键
+;    1. 新增 RunBoot / SpawnOnWinlogon / RunLock / LockAcquire / LockRelease；
+;    2. 单实例不再靠 #SingleInstance（分身同脚本会互相顶掉），改命名互斥量，
+;       且只拦正常角色；
+;    3. 启动后立刻走一遍回抢：开机登录那一下锁屏分身可能还占着键几百毫秒。
 ; ============================================================================
 
 APP_NAME := "键盘亮度调节"
-APP_VER  := "3.3"
+APP_VER  := "3.5"
 BASE_DIR := A_ScriptDir
 CFG_FILE := BASE_DIR "\配置.ini"
 LOG_FILE := BASE_DIR "\bright.log"
@@ -58,7 +77,29 @@ global HOTKEYS      := []           ; 已注册的热键表达式
 global MAPPING_ON   := ""
 global CAPTURED_VK  := 0
 global LAST_TICK    := 0
+global REACQ_LEFT   := 0           ; 解锁后回抢热键的剩余尝试次数
 global SELFTEST     := (A_Args.Length > 0 && A_Args[1] = "--selftest")
+
+; ---------- 角色分流：同一份脚本的三种身份（见文件头 v3.5 说明） ----------
+if (A_Args.Length >= 1 && A_Args[1] = "--boot") {
+    try RunBoot()
+    catch as e {
+        Log("启动器异常：" e.Message "（第 " e.Line " 行）")
+    }
+    ExitApp
+}
+if (A_Args.Length >= 1 && A_Args[1] = "--lock") {
+    try RunLock()
+    catch as e {
+        Log("锁屏分身异常：" e.Message "（第 " e.Line " 行）")
+    }
+    ExitApp
+}
+
+; 正常主程序只允许一份。以前靠 #SingleInstance Force，现在 --lock / --boot
+; 是同一份脚本，不能按脚本判重，所以自己占一个命名互斥量。
+if (!SELFTEST && !TakeMainMutex())
+    ExitApp
 
 A_IconTip := APP_NAME "  v" APP_VER
 
@@ -72,6 +113,10 @@ RegisterMapping()
 if (!SELFTEST)
     SyncStartup(CFG.Autostart)
 RefreshDeviceState()
+; 开机刚登录那一下，锁屏分身可能还占着热键几百毫秒（它看到解锁要 200~300ms 才放手）。
+; 这里立刻起一遍回抢，把「刚登录按了没反应」的窗口期也盖住。
+if (MAPPING_ON && !SELFTEST)
+    StartReacquireHotkeys()
 InitSessionWatch()                  ; 锁屏解锁 → 自动重装钩子
 OnMessage(0x0219, OnDeviceChange)   ; WM_DEVICECHANGE：插拔键盘时重新判断
 Log("启动  v" APP_VER "   变暗=" CFG.Dim "   变亮=" CFG.Bright "   步长=" CFG.Step)
@@ -318,17 +363,66 @@ InitSessionWatch() {
 
 OnSessionChange(wParam, lParam, msg, hwnd) {
     if (wParam = 7) {                   ; WTS_SESSION_LOCK
-        Log("会话已锁定")
+        Log("会话已锁定 → 让出热键给锁屏助手")
+        SetTimer(AfterUnlock, 0)        ; 万一是刚解锁十几秒内又锁了，取消待执行的兜底
+        ReleaseHotkeys()
     } else if (wParam = 8) {            ; WTS_SESSION_UNLOCK
-        Log("会话已解锁 → 15 秒后重装钩子")
+        Log("会话已解锁 → 15 秒后重装钩子，并立刻收回热键")
         SetTimer(AfterUnlock, -15000)
+        StartReacquireHotkeys()
     } else if (wParam = 5) {            ; WTS_SESSION_LOGON
         ; v3.2 漏了这个：冷启动登录走的是 LOGON，不是 UNLOCK，
         ; 所以「刚开机刚登录那一下按了没反应」根本没被处理过。
-        Log("会话已登录 → 15 秒后重装钩子")
+        Log("会话已登录 → 15 秒后重装钩子，并立刻收回热键")
         SetTimer(AfterUnlock, -15000)
+        StartReacquireHotkeys()
     }
     return 0
+}
+
+; 锁屏时把热键注销掉。RegisterHotKey 的占用是会话级的，不释放的话
+; 锁屏助手在 Winlogon 桌面上就注册不上（ERROR_HOTKEY_ALREADY_REGISTERED）。
+ReleaseHotkeys() {
+    global HOTKEYS
+    SetTimer(TryReacquireHotkeys, 0)
+    for expr in HOTKEYS {
+        try Hotkey(expr, "Off")
+    }
+    Log("热键已释放")
+}
+
+; 解锁/登录后把热键抢回来。刚解锁那一下锁屏助手可能还没松手，所以要试几次。
+StartReacquireHotkeys() {
+    global REACQ_LEFT
+    REACQ_LEFT := 30                    ; 30 × 300ms ≈ 9 秒
+    SetTimer(TryReacquireHotkeys, 300)
+    TryReacquireHotkeys()
+}
+
+TryReacquireHotkeys() {
+    global HOTKEYS, MAPPING_ON, REACQ_LEFT
+    if (!MAPPING_ON) {                  ; 键盘不在位就不抢
+        SetTimer(TryReacquireHotkeys, 0)
+        return
+    }
+    ok := true
+    for expr in HOTKEYS {
+        try Hotkey(expr, "On")
+        catch {
+            ok := false
+            break
+        }
+    }
+    if (ok) {
+        SetTimer(TryReacquireHotkeys, 0)
+        Log("热键已就绪")
+        return
+    }
+    REACQ_LEFT -= 1
+    if (REACQ_LEFT <= 0) {
+        SetTimer(TryReacquireHotkeys, 0)
+        Log("收回热键超时：锁屏助手可能还占着")
+    }
 }
 
 AfterUnlock() {
@@ -488,6 +582,211 @@ SyncStartup(want) {
     } else if (!want && cur != "") {
         if (reg.DeleteValue(-2147483647, sub, name) = 0)
             Log("已取消开机自启")
+    }
+}
+
+; ------------------------- 锁屏分身（SYSTEM） ------------------------------
+; 下面这些只在 --boot / --lock 两个身份里跑，正常主程序不碰。
+; 2026-12-19 真机验证通过：进 Winlogon 桌面 → 注册 vkB2/vkB1 → 收键调亮度 →
+; 弹亮度条 → 解锁退出，全链路 OK（探针日志见 lockprobe\probe.log）。
+
+CurrentPid() {
+    return DllCall("kernel32\GetCurrentProcessId", "UInt")
+}
+
+SessionId() {
+    sid := 0
+    DllCall("kernel32\ProcessIdToSessionId", "UInt", CurrentPid(), "UInt*", &sid)
+    return sid
+}
+
+DesktopName() {
+    h := DllCall("user32\GetThreadDesktop", "UInt", DllCall("kernel32\GetCurrentThreadId", "UInt"), "Ptr")
+    if (!h)
+        return "?"
+    buf := Buffer(512, 0)
+    need := 0
+    if DllCall("user32\GetUserObjectInformationW", "Ptr", h, "Int", 2, "Ptr", buf.Ptr, "UInt", buf.Size, "UInt*", &need, "Int")
+        return StrGet(buf, "UTF-16")
+    return "?"
+}
+
+; 当前会话是不是锁屏状态。WTSSessionInfoEx 的 SessionFlags：0=已锁 1=未锁（Win11）。
+LockState() {
+    p := 0
+    bytes := 0
+    if !DllCall("wtsapi32\WTSQuerySessionInformationW", "Ptr", 0, "UInt", SessionId(), "Int", 25, "Ptr*", &p, "UInt*", &bytes, "Int")
+        return "unknown"
+    flags := NumGet(p, 16, "Int")
+    DllCall("wtsapi32\WTSFreeMemory", "Ptr", p)
+    return flags = 0 ? "locked" : "unlocked"
+}
+
+TakeMainMutex() {
+    h := DllCall("kernel32\CreateMutexW", "Ptr", 0, "Int", 0, "WStr", "Local\KeyboardBrightnessMain", "Ptr")
+    if (!h)
+        return true
+    if (A_LastError = 183) {            ; ERROR_ALREADY_EXISTS：已经有一份主程序
+        DllCall("kernel32\CloseHandle", "Ptr", h)
+        return false
+    }
+    return true                         ; 句柄不关，进程退出时系统自动释放
+}
+
+EnablePriv(name) {
+    hTok := 0
+    if !DllCall("advapi32\OpenProcessToken", "Ptr", -1, "UInt", 0x28, "Ptr*", &hTok, "Int")
+        return false
+    buf := Buffer(16, 0)
+    NumPut("UInt", 1, buf, 0)
+    ok1 := DllCall("advapi32\LookupPrivilegeValueW", "Ptr", 0, "WStr", name, "Ptr", buf.Ptr + 4, "Int")
+    NumPut("UInt", 2, buf, 12)
+    ok2 := ok1 ? DllCall("advapi32\AdjustTokenPrivileges", "Ptr", hTok, "Int", 0, "Ptr", buf.Ptr, "UInt", 0, "Ptr", 0, "Ptr", 0, "Int") : 0
+    err := A_LastError
+    DllCall("kernel32\CloseHandle", "Ptr", hTok)
+    return ok2 && (err = 0)
+}
+
+; 把同一脚本以 SYSTEM + 指定会话 + Winlogon 桌面启动。成功返回 true 并写出 pid。
+SpawnOnWinlogon(sessionId, &pidOut) {
+    hTok := 0
+    hNew := 0
+    if !DllCall("advapi32\OpenProcessToken", "Ptr", -1, "UInt", 0x010B, "Ptr*", &hTok, "Int") {
+        Log("  启动器：OpenProcessToken 失败 err=" A_LastError)
+        return false
+    }
+    if !DllCall("advapi32\DuplicateTokenEx", "Ptr", hTok, "UInt", 0x02000000, "Ptr", 0, "Int", 1, "Int", 1, "Ptr*", &hNew, "Int") {
+        Log("  启动器：DuplicateTokenEx 失败 err=" A_LastError)
+        DllCall("kernel32\CloseHandle", "Ptr", hTok)
+        return false
+    }
+    sidBuf := Buffer(4, 0)
+    NumPut("UInt", sessionId, sidBuf, 0)
+    if !DllCall("advapi32\SetTokenInformation", "Ptr", hNew, "Int", 12, "Ptr", sidBuf.Ptr, "UInt", 4, "Int") {
+        Log("  启动器：SetTokenInformation 失败 err=" A_LastError)
+        DllCall("kernel32\CloseHandle", "Ptr", hNew)
+        DllCall("kernel32\CloseHandle", "Ptr", hTok)
+        return false
+    }
+
+    cmd := '"' A_AhkPath '" "' A_ScriptFullPath '" --lock'
+    cmdBuf := Buffer(StrPut(cmd, "UTF-16"), 0)
+    StrPut(cmd, cmdBuf, "UTF-16")
+
+    si := Buffer(104, 0)
+    NumPut("UInt", 104, si, 0)
+    deskBuf := Buffer(StrPut("WinSta0\Winlogon", "UTF-16"), 0)
+    StrPut("WinSta0\Winlogon", deskBuf, "UTF-16")
+    NumPut("Ptr", deskBuf.Ptr, si, 16)
+    pi := Buffer(24, 0)
+
+    ok := DllCall("advapi32\CreateProcessAsUserW", "Ptr", hNew, "Ptr", 0, "Ptr", cmdBuf.Ptr, "Ptr", 0, "Ptr", 0, "Int", 0, "UInt", 0, "Ptr", 0, "Ptr", 0, "Ptr", si.Ptr, "Ptr", pi.Ptr, "Int")
+    err := A_LastError
+    if (ok) {
+        pidOut := NumGet(pi, 16, "UInt")
+        DllCall("kernel32\CloseHandle", "Ptr", NumGet(pi, 0, "Ptr"))
+        DllCall("kernel32\CloseHandle", "Ptr", NumGet(pi, 8, "Ptr"))
+    } else {
+        Log("  启动器：CreateProcessAsUserW 失败 err=" err)
+    }
+    DllCall("kernel32\CloseHandle", "Ptr", hNew)
+    DllCall("kernel32\CloseHandle", "Ptr", hTok)
+    return ok
+}
+
+; --boot：开机被 SYSTEM 任务拉起。把 --lock 分身放进 Winlogon 桌面，并盯着它，退出就重拉。
+RunBoot() {
+    A_IconHidden := true
+    Log("启动器（--boot）启动  session=" SessionId())
+    for p in ["SeTcbPrivilege", "SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege", "SeImpersonatePrivilege"]
+        EnablePriv(p)
+    loop {
+        sid := DllCall("kernel32\WTSGetActiveConsoleSessionId", "UInt")
+        if (sid = 0xFFFFFFFF || sid = 0) {
+            Sleep(1000)
+            continue
+        }
+        pid := 0
+        if (!SpawnOnWinlogon(sid, &pid)) {
+            Sleep(1000)
+            continue
+        }
+        Log("锁屏分身已启动  pid=" pid "  会话=" sid "  桌面=Winlogon")
+        while (ProcessExist(pid))
+            Sleep(2000)
+        Log("锁屏分身退出（pid=" pid "），2 秒后重拉")
+        Sleep(2000)
+    }
+}
+
+; --lock：常驻 Winlogon 桌面的锁屏分身。锁屏→抢注册两个亮度键；解锁→放手等下次。
+RunLock() {
+    A_IconHidden := true
+    Log("锁屏分身启动  session=" SessionId() "  desktop=" DesktopName() "  user=" A_UserName)
+    loop {
+        while (LockState() != "locked")
+            Sleep(300)
+        if (!IsKeyboardPresent()) {
+            Sleep(2000)
+            continue
+        }
+        if (LockAcquire()) {
+            Log("锁屏热键就绪：" CFG.Dim " / " CFG.Bright "  步长 " CFG.Step)
+            while (LockState() == "locked")
+                Sleep(200)
+            LockRelease()
+            Log("解锁 → 锁屏热键已释放")
+        } else {
+            Sleep(2000)
+        }
+    }
+}
+
+; 给锁屏桌面注册两个亮度键。主程序刚让出来时可能差几十毫秒，所以边试边等。
+LockAcquire() {
+    global CFG, HOTKEYS
+    HOTKEYS := []
+    pairs := [["dim", CFG.Dim], ["bright", CFG.Bright]]
+    seen := Map()
+    for p in pairs {
+        expr := KeyExpr(p[2])
+        if (expr = "" || seen.Has(StrUpper(expr)))
+            continue
+        seen[StrUpper(expr)] := true
+        delta := (p[1] = "dim") ? -CFG.Step : CFG.Step
+        try {
+            Hotkey(expr, BrightnessStep.Bind(delta), "Off")
+            HOTKEYS.Push(expr)
+        } catch as e {
+            Log("锁屏热键创建失败 " expr "：" e.Message)
+        }
+    }
+    if (HOTKEYS.Length = 0)
+        return false
+    t0 := A_TickCount
+    loop {
+        ok := true
+        for expr in HOTKEYS {
+            try Hotkey(expr, "On")
+            catch {
+                ok := false
+            }
+        }
+        if (ok)
+            return true
+        if (A_TickCount - t0 > 8000) {
+            LockRelease()
+            Log("锁屏热键注册超时（主程序可能还占着）")
+            return false
+        }
+        Sleep(150)
+    }
+}
+
+LockRelease() {
+    global HOTKEYS
+    for expr in HOTKEYS {
+        try Hotkey(expr, "Off")
     }
 }
 

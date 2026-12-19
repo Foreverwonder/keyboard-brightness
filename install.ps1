@@ -71,6 +71,12 @@ Write-Host '  脚本：已部署'
 $readme = Join-Path $PSScriptRoot '说明.txt'
 if (Test-Path $readme) { Copy-Item $readme (Join-Path $TargetDir '说明.txt') -Force }
 
+# 锁屏分身（v3.5）的安装/卸载入口，原样拷过去，用户右键管理员运行即可
+foreach ($f in @('安装锁屏助手.cmd', '卸载锁屏助手.cmd')) {
+    $src = Join-Path $PSScriptRoot $f
+    if (Test-Path $src) { Copy-Item $src (Join-Path $TargetDir $f) -Force }
+}
+
 # ---------- 3. 配置 ----------
 # 已经有一份就不覆盖：升级的时候不该把用户改过的键位冲掉。
 if (Test-Path $ConfigPath) {
@@ -107,5 +113,6 @@ catch {
 Write-Host ''
 Write-Host '装好了。'
 Write-Host '按一下配置里指定的那两个键（默认是「停止」和「上一曲」），亮度会变，屏幕会弹系统亮度条。'
+Write-Host '锁屏时也想调：右键「以管理员身份运行」目录里的 安装锁屏助手.cmd（装一次，开机自动起）。'
 Write-Host ('没反应就看 ' + (Join-Path $TargetDir 'bright.log') + '，里面会写明白键盘认到没有。')
 Write-Host ''
