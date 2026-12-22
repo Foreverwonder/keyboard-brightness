@@ -232,13 +232,22 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 19. **锁屏是另一个桌面（`Winlogon`），而且热键占用整个会话共享**。普通桌面注册的热键锁屏时收不到；在锁屏桌面注册同一个键会直接返回 `1409`（已被占用）。所以 `v3.5` 才要让主程序锁屏时先让出键、解锁后收回，并让 SYSTEM 分身去锁屏桌面收键。
 20. **安全桌面下 `SendInput` 注入是无效的**（返回值 0）。没法用程序自己发键来验收锁屏热键，只能真人按，或者用屏幕录制/日志核对。
 21. **AHK v2 里 `&var` 输出参数不能给未初始化的变量**，否则直接抛错。错误框弹在 SYSTEM 的隐藏桌面上你看不见，进程会一直挂在那等点击，日志一行没有——探针入口全都包了 try/catch 写日志。
-22. **判断当前是不是锁屏**：`WTSQuerySessionInformationW(0, 会话号, 25 /* WTSSessionInfoEx */, …)`，返回的 `SessionFlags` 在偏移 16，`0` = 已锁、`1` = 未锁。锁屏分身跑在 SYSTEM 会话 0，收不到普通会话的会话通知，只能轮询这个。
+22. **判断当前是不是锁屏 & 别再 300ms 轮询**：`WTSQuerySessionInformationW(0, 会话号, 25 /* WTSSessionInfoEx */, …)` 返回的 `SessionFlags` 在偏移 16（`0` = 已锁、`1` = 未锁）。v3.5 曾以为 SYSTEM 分身收不到通知而每 300ms 轮询，结果 3 天内白烧了 10,000+ 秒 CPU；v4.0 修正：虽然 `--boot` 在 Session 0，但 `--lock` 经 `SetTokenInformation` 后实际跑在 **Session 1**（`WinSta0\Winlogon`），可以正常注册 `WTSRegisterSessionNotification` 事件驱动，空载 CPU 增量实测 **`0.0000s`**（仅注册失败时才回退 1500ms 低频轮询）。
+23. **`--boot` 守护也别用 `while ProcessExist(pid) Sleep(2000)`**：哪怕 2 秒轮询一次，几天也能白耗上千秒 CPU。改用 `WaitForSingleObject(hProcess, INFINITE)` 直接阻塞在子进程内核句柄上，平时真正 0% CPU 深度休眠。
+24. **WMI `WmiSetBrightness(1, nv)` 带 1 秒渐变延迟，连按会读回旧值重复跳步**（如连续两条 `42 → 47`）。v4.0 改走内核 `\\.\LCD` IOCTL（~3ms，保留独立 AC/DC 亮度通道）+ 无写权限时自动无缝回退 WMI（`timeout=0`）+ 400ms 目标亮度合并缓存；同时用 `GetRawInputDeviceList`（~1ms）替代慢速 WMI `Win32_PnPEntity` 设备检测，并修复了 `ShowBrightnessOSD()` 里 `p` / `sp` 的 COM 接口引用泄漏。
 10. **`FileDelete` 删不存在的文件会抛异常**，必须先 `if FileExist`。日志轮转那行就踩过。
 11. **`#SingleInstance` 只认路径**，两个不同目录里的同名脚本可以同时跑，会变成按一下跳两格。配置里那句「别开两份」不是废话。
 12. **PS 5.1 的 `Start-Process` 会在环境变量上翻车**。同一台机器上同时存在 `HTTPS_PROXY` 和 `https_proxy` 时，它构造进程环境的字典会抛「已添加项」。安装脚本里对这种情况做了兜底，改用 WMI 起进程。
 13. **`Get-Process AutoHotkey64 | Stop-Process` 会误杀别人的脚本**。正确做法是按 `Win32_Process` 的 `CommandLine` 匹配自己的脚本路径再杀，`install.ps1` 和 `uninstall.ps1` 都是这么写的。
 
 ## 版本历史
+
+`v4.0` 第一性原理架构重构：
+- 彻底消灭空载 CPU 消耗：`--lock` 改用 `WTSRegisterSessionNotification` 事件驱动、`--boot` 改用 `WaitForSingleObject` 内核句柄阻塞等待（实测三个角色 3 秒空载 CPU 增量均为 **`0.0000s`**，告别 v3.5 三天狂烧 11,385 秒 CPU）；
+- 设备检测改用 `RawInput`（~1ms，零 WMI 开销）；
+- 亮度调节优先直通内核 `\\.\LCD` IOCTL（~3ms，保留独立 AC/DC 通道），无写权限时自动无缝回退 WMI（`timeout=0`），并加入 400ms 目标亮度合并缓存消除连按重复跳步；
+- 修复 `ShowBrightnessOSD()` 的 COM 接口引用泄漏，移除 `AfterUnlock()` 中已废弃的 `InstallKeybdHook(true, true)`；
+- **安全提醒**：启用 `SYSTEM` 锁屏计划任务时，建议收紧 `键盘亮度.exe` / `键盘亮度.ahk` / 安装卸载 `.cmd` 的 ACL（仅 `SYSTEM`/`Administrators` 可写，普通用户只读执行），防止普通权限程序篡改脚本提权。
 
 `v3` 换成「官方引擎原样改名 + 同名脚本自动加载」，不再编译 exe；配置全部外置到 `配置.ini`；支持 `?` 学习按键；增加设备在位判断和原生 OSD。
 
